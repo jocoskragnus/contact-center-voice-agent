@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice agent test client</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #2563eb; }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 16px; opacity: .7; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 12px; padding: 10px 14px; }
+  legend { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; opacity: .7; }
+  label { margin-right: 16px; white-space: nowrap; }
+  input[type=number] { width: 64px; }
+  button { font: inherit; padding: 8px 18px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  #state { display: inline-block; min-width: 130px; text-align: center; font-weight: 600; padding: 6px 12px;
+           border-radius: 999px; border: 1px solid var(--line); margin-left: 12px; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .pane { border: 1px solid var(--line); border-radius: 8px; padding: 10px; height: 320px; overflow: auto; }
+  .pane h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; opacity: .7; margin: 0 0 6px; }
+  .turn { margin: 4px 0; } .turn b { text-transform: capitalize; }
+  #log div { font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+  .hint { font-size: 13px; opacity: .7; margin-top: 12px; }
+  @media (max-width: 640px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>Contact-center voice agent</h1>
+<p class="sub">Browser stands in for the phone line: 8 kHz audio in and out, 20 ms frames.</p>
+
+<fieldset>
+  <legend>Call setup</legend>
+  <label>Codec
+    <select id="codec"><option value="pcm16">PCM16 8 kHz</option><option value="ulaw">G.711 mu-law 8 kHz</option></select>
+  </label>
+  <label><input type="checkbox" id="fTimeout"> Tool timeout</label>
+  <label>503 count <input type="number" id="f503" min="0" value="0"></label>
+  <label>Drop model socket after <input type="number" id="fDrop" min="0" value="0"> s</label>
+</fieldset>
+
+<button id="start" class="primary">Start call</button>
+<button id="stop" disabled>Hang up</button>
+<span id="state">IDLE</span>
+
+<div class="cols" style="margin-top:12px">
+  <div class="pane"><h2>Transcript</h2><div id="transcript"></div></div>
+  <div class="pane"><h2>Events</h2><div id="log"></div></div>
+</div>
+<p class="hint">Try: reference <b>BK-1001</b>, phone ending <b>123 4567</b>, move to <b>15 December at 10:00</b>.
+Use headphones so the agent does not interrupt itself. Chrome or Edge recommended.
+Data: <a href="/api/bookings">/api/bookings</a> · <a href="/api/handoffs">/api/handoffs</a> · <a href="/api/telemetry">/api/telemetry</a></p>
+
+<script>
+const RATE = 8000, FRAME = 160;  // 20 ms
+const $ = id => document.getElementById(id);
+let ws, ctx, micStream, workletNode, nextPlayTime = 0, sources = [], codec = "pcm16";
+
+// --- G.711 mu-law, same algorithm as src/audio/codec.py ---
+function ulawEncode(sample) {
+  let sign = sample < 0 ? 0x80 : 0, mag = Math.min(Math.abs(sample), 32635) + 0x84, exp = 7;
+  for (let mask = 0x4000; (mag & mask) === 0 && exp > 0; mask >>= 1) exp--;
+  return ~(sign | (exp << 4) | ((mag >> (exp + 3)) & 0x0F)) & 0xFF;
+}
+function ulawDecode(byte) {
+  const u = ~byte & 0xFF, mag = ((((u & 0x0F) << 3) + 0x84) << ((u >> 4) & 7)) - 0x84;
+  return (u & 0x80) ? -mag : mag;
+}
+
+function log(text) {
+  const row = document.createElement("div");
+  row.textContent = new Date().toISOString().slice(11, 23) + "  " + text;
+  $("log").prepend(row);
+}
+function setState(state) { $("state").textContent = state; }
+
+function playFrame(buffer) {
+  let samples;
+  if (codec === "ulaw") {
+    const bytes = new Uint8Array(buffer);
+    samples = new Float32Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) samples[i] = ulawDecode(bytes[i]) / 32768;
+  } else {
+    const pcm = new Int16Array(buffer);
+    samples = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
+  }
+  const audio = ctx.createBuffer(1, samples.length, RATE);
+  audio.copyToChannel(samples, 0);
+  const source = ctx.createBufferSource();
+  source.buffer = audio;
+  source.connect(ctx.destination);
+  nextPlayTime = Math.max(nextPlayTime, ctx.currentTime + 0.03);
+  source.start(nextPlayTime);
+  nextPlayTime += audio.duration;
+  sources.push(source);
+  source.onended = () => { sources = sources.filter(s => s !== source); };
+}
+
+function clearPlayback() {  // barge-in: drop whatever is still scheduled locally
+  for (const source of sources) { try { source.stop(); } catch (e) {} }
+  sources = []; nextPlayTime = 0;
+}
+
+function onEvent(event) {
+  switch (event.type) {
+    case "state": setState(event.state); log(`state -> ${event.state} (${event.reason})`); break;
+    case "transcript": {
+      const row = document.createElement("div");
+      row.className = "turn";
+      const who = document.createElement("b");
+      who.textContent = event.role + ": ";
+      row.append(who, event.text);
+      $("transcript").append(row);
+      row.scrollIntoView();
+      break;
+    }
+    case "clear": clearPlayback(); log("clear playback (barge-in)"); break;
+    case "tool": log(`tool ${event.name} ok=${event.ok} error=${event.error} attempts=${event.attempts} cached=${event.cached} ${event.duration_ms} ms`); break;
+    case "notice":
+      log("notice: " + event.say);
+      if (window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance(event.say));
+      break;
+    case "error": log("error: " + event.message); break;
+    case "call_ended": log("call ended: " + event.reason); break;
+  }
+}
+
+const workletSource = `
+class Capture extends AudioWorkletProcessor {
+  process(inputs) {
+    const channel = inputs[0][0];
+    if (channel) this.port.postMessage(channel.slice(0));
+    return true;
+  }
+}
+registerProcessor("capture", Capture);`;
+
+async function start() {
+  $("start").disabled = true;
+  codec = $("codec").value;
+  try {
+    ctx = new AudioContext({ sampleRate: RATE });  // browser resamples the mic to 8 kHz
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSource], { type: "text/javascript" })));
+  } catch (err) {
+    log("audio setup failed: " + err.message);
+    $("start").disabled = false;
+    return;
+  }
+
+  const params = new URLSearchParams({ codec });
+  if ($("fTimeout").checked) params.set("fault_tool_timeout", "1");
+  if (+$("f503").value > 0) params.set("fault_503_count", $("f503").value);
+  if (+$("fDrop").value > 0) params.set("fault_ws_disconnect_after_s", $("fDrop").value);
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/call?${params}`);
+  ws.binaryType = "arraybuffer";
+
+  let pending = new Float32Array(0);
+  workletNode = new AudioWorkletNode(ctx, "capture");
+  workletNode.port.onmessage = ({ data }) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const merged = new Float32Array(pending.length + data.length);
+    merged.set(pending); merged.set(data, pending.length);
+    let offset = 0;
+    for (; offset + FRAME <= merged.length; offset += FRAME) {
+      const pcm = new Int16Array(FRAME);
+      for (let i = 0; i < FRAME; i++) pcm[i] = Math.max(-1, Math.min(1, merged[offset + i])) * 32767;
+      ws.send(codec === "ulaw" ? Uint8Array.from(pcm, ulawEncode) : pcm);
+    }
+    pending = merged.slice(offset);
+  };
+  ctx.createMediaStreamSource(micStream).connect(workletNode);
+
+  ws.onopen = () => { $("stop").disabled = false; log("connected"); };
+  ws.onmessage = ({ data }) => typeof data === "string" ? onEvent(JSON.parse(data)) : playFrame(data);
+  ws.onclose = () => { log("socket closed"); teardown(); };
+}
+
+function teardown() {
+  if (micStream) micStream.getTracks().forEach(track => track.stop());
+  if (workletNode) workletNode.disconnect();
+  // Let the closing message finish before the audio context goes away.
+  const closing = ctx;
+  setTimeout(() => closing && closing.close(), Math.max(0, (nextPlayTime - (closing ? closing.currentTime : 0)) * 1000) + 300);
+  micStream = workletNode = ws = null;
+  $("start").disabled = false; $("stop").disabled = true;
+}
+
+$("start").onclick = start;
+$("stop").onclick = () => { if (ws) ws.send(JSON.stringify({ type: "hangup" })); };
+</script>
+</body>
+</html>

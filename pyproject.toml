@@ -1,0 +1,11 @@
+[project]
+name = "contact-center-voice-agent"
+version = "0.1.0"
+description = "Contact-center voice AI agent prototype on the OpenAI Realtime API"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
