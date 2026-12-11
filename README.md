@@ -189,6 +189,8 @@ Covered: happy-path lookup and reschedule, barge-in truncation mid-playback, ide
 
 ## Known limits
 
+The full list of design choices and accepted shortcuts is in [DECISIONS.md](DECISIONS.md).
+
 - The eval suite uses a scripted transport. The live path needs your own `OPENAI_API_KEY`.
 - `audio_end_ms` on truncation is the server's playout estimate. It can be off by up to the client lead (100 ms).
 - If the caller speaks while a tool is running, server VAD may start its own response before the tool output is added. The controller tolerates this but does not suppress it.
